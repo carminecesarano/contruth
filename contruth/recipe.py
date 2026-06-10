@@ -1,0 +1,155 @@
+"""Recipe loading and validation.
+
+A recipe is the single source of truth: both the Dockerfile and the
+ground-truth document are compiled from it (single-source principle, §5.1
+of the design doc). Ground truth is *emitted*, never *recovered*.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+from typing import Any
+
+import yaml
+
+LAYER_CLASSES = {"L0", "L1", "L2", "L3"}
+INSTALL_KINDS = {"apt", "apk", "pip", "npm", "synthetic", "static_c", "static_go"}
+CONFOUNDER_TYPES = {
+    "strip_metadata",      # CF-1
+    "falsify_metadata",    # CF-2
+    "phantom",             # CF-3
+    "vendor",              # CF-4
+    # CF-5 static_link is an install.kind (static_c/static_go), not a transform
+    "leftover",            # CF-6
+    "duplicate_version",   # CF-7
+    "nonstandard_prefix",  # CF-8
+    "bundled_so",          # CF-9
+    "relocation",          # CF-10
+}
+NO_TARGET = {"leftover"}
+
+
+class RecipeError(ValueError):
+    pass
+
+
+def _require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RecipeError(msg)
+
+
+def load_recipe(path: str | pathlib.Path) -> dict[str, Any]:
+    path = pathlib.Path(path)
+    with open(path, "r", encoding="utf-8") as fh:
+        recipe = yaml.safe_load(fh)
+    validate_recipe(recipe)
+    recipe["_source_path"] = str(path)
+    return recipe
+
+
+def validate_recipe(recipe: dict[str, Any]) -> None:
+    _require(isinstance(recipe, dict), "recipe must be a mapping")
+    for key in ("name", "tier", "base", "components"):
+        _require(key in recipe, f"recipe missing required key: {key}")
+    base = recipe["base"]
+    _require("image" in base, "base.image required (pin by tag AND digest)")
+    _require("digest" in base, "base.digest required: pin the base by digest")
+
+    ids = set()
+    for comp in recipe["components"]:
+        _require("id" in comp, "every component needs an id")
+        _require(comp["id"] not in ids, f"duplicate component id {comp['id']}")
+        ids.add(comp["id"])
+        for key in ("purl", "version", "layer_class", "install"):
+            _require(key in comp, f"component {comp['id']} missing {key}")
+        _require(
+            comp["layer_class"] in LAYER_CLASSES,
+            f"component {comp['id']}: layer_class must be one of {LAYER_CLASSES}",
+        )
+        kind = comp["install"].get("kind")
+        _require(
+            kind in INSTALL_KINDS,
+            f"component {comp['id']}: install.kind must be one of {INSTALL_KINDS}",
+        )
+        _require(
+            comp.get("arm") in ("real", "synthetic"),
+            f"component {comp['id']}: arm must be 'real' or 'synthetic' "
+            "(two-arm reporting discipline, design doc §5.5)",
+        )
+
+    for conf in recipe.get("confounders", []):
+        _require(
+            conf.get("type") in CONFOUNDER_TYPES,
+            f"unknown confounder type {conf.get('type')!r}; "
+            f"known: {sorted(CONFOUNDER_TYPES)}",
+        )
+        if conf["type"] not in NO_TARGET:
+            _require(
+                conf.get("target") in ids,
+                f"confounder {conf['type']} targets unknown component "
+                f"{conf.get('target')!r}",
+            )
+
+
+def initial_ground_truth(recipe: dict[str, Any]) -> dict[str, Any]:
+    """Ground truth as implied by the recipe BEFORE confounder transforms.
+
+    Confounders then rewrite labels via contruth.confounders.apply_labels —
+    they never invalidate the document silently.
+    """
+    components = []
+    for comp in recipe["components"]:
+        components.append(
+            {
+                "id": comp["id"],
+                "purl": comp["purl"],
+                "name": comp.get("name") or _name_from_purl(comp["purl"]),
+                "version": comp["version"],
+                "layer_class": comp["layer_class"],
+                "evidence_class": "declared_and_manifest"
+                if comp["install"]["kind"] in ("apt", "apk", "pip", "npm")
+                else "manifest_only",
+                "arm": comp["arm"],
+                "interior": comp.get("interior", "unenumerated"),
+                "confounders": [],
+                "files": [],  # filled post-build by layer-diff attribution
+                "provenance": comp.get("provenance", {}),
+            }
+        )
+    return {
+        "schema_version": "0.1",
+        "image_name": recipe["name"],
+        "tier": recipe["tier"],
+        "base": {
+            "image": recipe["base"]["image"],
+            "digest": recipe["base"]["digest"],
+            "components_file": recipe["base"].get("components_file"),
+        },
+        "components": components,
+        "closed_world": {
+            "asserted": True,
+            "exceptions": [
+                "base image contents (enumerated separately if components_file set)",
+                "infra-step files (apt lists, helper scripts) -> infra_files",
+                "files generated by installers inside a component layer are "
+                "attributed to that component (e.g. .pyc)",
+            ],
+        },
+        "infra_files": [],
+        "unattributed_files": [],
+        "attribution": {"status": "pending", "method": "layer-diff"},
+    }
+
+
+def _name_from_purl(purl: str) -> str:
+    body = purl.split("@", 1)[0]
+    body = body.split("?", 1)[0]
+    return body.rstrip("/").split("/")[-1]
+
+
+def dump_json(obj: Any, path: str | pathlib.Path) -> None:
+    pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, sort_keys=False)
+        fh.write("\n")
